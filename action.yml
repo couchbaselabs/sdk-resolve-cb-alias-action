@@ -1,0 +1,37 @@
+name: resolve-cb-alias
+description: Resolves a couchbaselabs/cb-alias product alias (e.g. 7.6-release) to a concrete product version
+
+inputs:
+  alias:
+    description: 'Alias in the form <minor>-<channel> (e.g. 7.6-release, 8.5-stable)'
+    required: true
+  product:
+    description: 'Product name as listed in cb-alias products.yml (e.g. couchbase-server, sync-gateway)'
+    required: false
+    default: couchbase-server
+
+outputs:
+  version:
+    description: 'The resolved concrete product version'
+    value: ${{ steps.resolve.outputs.version }}
+
+runs:
+  using: composite
+  steps:
+    - name: Resolve product version
+      id: resolve
+      shell: bash
+      env:
+        PRODUCT: ${{ inputs.product }}
+        SERVER_ALIAS: ${{ inputs.alias }}
+      run: |
+        MINOR="${SERVER_ALIAS%-*}"
+        CHANNEL="${SERVER_ALIAS##*-}"
+        curl -fsSL https://raw.githubusercontent.com/couchbaselabs/cb-alias/master/products.yml -o products.yml
+        VERSION="$(yq '."'"$PRODUCT"'"."'"$MINOR"'"."'"$CHANNEL"'"' products.yml)"
+        if [[ -z "$VERSION" || "$VERSION" == "null" ]]; then
+          echo "Could not resolve alias '$SERVER_ALIAS' for product '$PRODUCT' (minor=$MINOR, channel=$CHANNEL)" >&2
+          exit 1
+        fi
+        echo "Resolved $PRODUCT $SERVER_ALIAS to $VERSION"
+        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
