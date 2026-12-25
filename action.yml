@@ -22,16 +22,8 @@ runs:
       id: resolve
       shell: bash
       env:
+        ACTION_PATH: ${{ github.action_path }}
         PRODUCT: ${{ inputs.product }}
         SERVER_ALIAS: ${{ inputs.alias }}
-      run: |
-        MINOR="${SERVER_ALIAS%-*}"
-        CHANNEL="${SERVER_ALIAS##*-}"
-        curl -fsSL https://raw.githubusercontent.com/couchbaselabs/cb-alias/master/products.yml -o products.yml
-        VERSION="$(yq '."'"$PRODUCT"'"."'"$MINOR"'"."'"$CHANNEL"'"' products.yml)"
-        if [[ -z "$VERSION" || "$VERSION" == "null" ]]; then
-          echo "Could not resolve alias '$SERVER_ALIAS' for product '$PRODUCT' (minor=$MINOR, channel=$CHANNEL)" >&2
-          exit 1
-        fi
-        echo "Resolved $PRODUCT $SERVER_ALIAS to $VERSION"
-        echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+        GITHUB_TOKEN: ${{ github.token }}
+      run: ruby "$ACTION_PATH/resolve.rb"
