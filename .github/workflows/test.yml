@@ -1,0 +1,45 @@
+name: test
+permissions: {}
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run resolver self-test
+        shell: bash
+        run: ruby -w resolve.rb --self-test
+      - name: Resolve live alias via composite action
+        id: resolve
+        timeout-minutes: 5
+        uses: ./
+        with:
+          alias: 8.0-release
+      - name: Verify output
+        shell: bash
+        env:
+          RESOLVED_VERSION: ${{ steps.resolve.outputs.version }}
+        run: |
+          if [[ ! "$RESOLVED_VERSION" =~ ^8\.0\.[0-9]+ ]]; then
+            echo "Unexpected resolved version: '$RESOLVED_VERSION'" >&2
+            exit 1
+          fi
+          if [[ -e products.yml ]]; then
+            echo "Workspace polluted with products.yml" >&2
+            exit 1
+          fi
