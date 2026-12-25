@@ -373,7 +373,7 @@ module ResolveCbAlias
     def pause_before_retry(url, attempt, max_attempts, start, deadline, reason, retry_after)
       now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
       elapsed = now - start
-      remaining = deadline ? deadline - now : 0
+      remaining = deadline ? deadline - now : Float::INFINITY
       delay = compute_retry_delay(attempt, max_attempts, remaining, retry_after)
       if delay.nil?
         raise TransientError,
@@ -557,6 +557,10 @@ module ResolveCbAlias
         [:status, [503, {}, "Service Unavailable"]],
         [:ok, VALID_YAML],
       ],
+      "/flaky503_unbounded" => [
+        [:status, [503, {}, "Service Unavailable"]],
+        [:ok, VALID_YAML],
+      ],
       "/multi5xx" => [
         [:status, [500, {}, "err"]],
         [:status, [502, {}, "err"]],
@@ -720,6 +724,7 @@ module ResolveCbAlias
       SelfTest.assert_eq(Headers.retry_after_seconds({"retry-after" => "Fri, 25 Dec 2026 12:00:07 GMT"}, now: now), 7, "HTTP-date")
       SelfTest.assert_eq(Backoff.compute(1, 60, 120.0, backoff_base: 1, max_backoff: 30), 60, "Retry-After > max_backoff")
       SelfTest.assert_eq(Backoff.compute(1, 60, 45.0, backoff_base: 1, max_backoff: 30), nil, "Retry-After > budget")
+      SelfTest.assert_eq(Backoff.compute(1, 60, Float::INFINITY, backoff_base: 1, max_backoff: 30), 60, "unbounded budget")
       SelfTest.assert_eq(Backoff.compute(1, nil, 120.0, backoff_base: 60, max_backoff: 30), 30, "exp capped at max_backoff")
     end
 
@@ -740,6 +745,11 @@ module ResolveCbAlias
       )
       dt = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
       SelfTest.assert_true(err.is_a?(TransientError) && dt < 5.5, "budget caps curl --max-time (#{dt.round(2)}s)")
+
+      ver, err, _gho = SelfTest.run_case(
+        "SERVER_ALIAS" => "8.0-release", "CB_ALIAS_URL" => "#{base}/flaky503_unbounded", "CB_ALIAS_RETRY_MAX_TIME" => "0"
+      )
+      SelfTest.assert_eq([err, ver, counts["/flaky503_unbounded"]], [nil, "8.0.4", 2], "zero budget keeps attempt cap")
     end
 
     def verify_github_secondary_rate_limit
