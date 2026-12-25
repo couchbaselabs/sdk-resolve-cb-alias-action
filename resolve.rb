@@ -166,15 +166,19 @@ module ResolveCbAlias
     end
   end
 
-  # Computes jittered exponential backoff clamped to Retry-After and remaining retry budget.
+  # Computes jittered exponential backoff and validates Retry-After against remaining retry budget.
   module Backoff
     module_function
 
+    # Returns the integer sleep duration in seconds, or nil when waiting cannot leave >= 1s for a retry.
     def compute(attempt, retry_after, remaining, backoff_base:, max_backoff:)
-      delay = exponential(attempt, backoff_base: backoff_base, max_backoff: max_backoff)
-      delay = [delay, retry_after].max if retry_after
-      delay = [delay, max_backoff].min
-      delay = [delay, remaining.floor].min if remaining.positive?
+      max_sleep = remaining - 1.0
+      return nil if max_sleep.negative?
+
+      exp_delay = exponential(attempt, backoff_base: backoff_base, max_backoff: max_backoff)
+      delay = retry_after ? [exp_delay, retry_after].max : exp_delay
+      return nil if delay > max_sleep
+
       [delay, 0].max
     end
 
@@ -230,11 +234,12 @@ module ResolveCbAlias
 
     module_function
 
-    def get(url, config, headers_path, body_path, is_github_api:, use_auth:)
+    def get(url, config, headers_path, body_path, is_github_api:, use_auth:, max_time: config.max_time)
+      connect_timeout = config.connect_timeout.positive? ? [config.connect_timeout, max_time].min : max_time
       args = [
         "-sS", "-L",
-        "--connect-timeout", config.connect_timeout.to_s,
-        "--max-time", config.max_time.to_s,
+        "--connect-timeout", connect_timeout.to_s,
+        "--max-time", max_time.to_s,
         "-D", headers_path,
         "-o", body_path,
         "-w", CURL_WRITE_OUT
@@ -259,6 +264,11 @@ module ResolveCbAlias
       return {} unless File.exist?(headers_path)
 
       Headers.parse_final(File.binread(headers_path).encode(Encoding::UTF_8, Encoding::ISO_8859_1))
+    end
+
+    def format_error(status, stderr)
+      detail = stderr.tr("\r\n", "  ").strip
+      detail.empty? ? "curl exit #{status.exitstatus}" : "curl exit #{status.exitstatus} (#{detail})"
     end
   end
 
@@ -291,11 +301,13 @@ module ResolveCbAlias
       headers_path = File.join(dir, "headers")
       body_path = File.join(dir, "products.yml")
       start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      deadline = budget.positive? ? start + budget : nil
       attempt = 1
 
       while attempt <= max_attempts
+        attempt_timeout = bounded_timeout(url, attempt, max_attempts, start, deadline)
         outcome, value, retry_after = single_attempt(
-          url, headers_path, body_path, is_github_api: is_github_api, use_auth: use_auth
+          url, headers_path, body_path, is_github_api: is_github_api, use_auth: use_auth, max_time: attempt_timeout
         )
         return value if outcome == :ok
 
@@ -304,19 +316,31 @@ module ResolveCbAlias
           next
         end
 
-        pause_before_retry(url, attempt, max_attempts, start, budget, value, retry_after)
+        pause_before_retry(url, attempt, max_attempts, start, deadline, value, retry_after)
         attempt += 1
       end
     end
 
-    def single_attempt(url, headers_path, body_path, is_github_api:, use_auth:)
+    def bounded_timeout(url, attempt, max_attempts, start, deadline)
+      return @config.max_time if deadline.nil?
+
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      remaining = deadline - now
+      if remaining < 1.0
+        raise TransientError, "Retry budget exhausted before attempt #{attempt}/#{max_attempts} for #{url} (#{(now - start).round(1)}s)"
+      end
+
+      @config.max_time.positive? ? [@config.max_time, remaining.floor].min : remaining.floor
+    end
+
+    def single_attempt(url, headers_path, body_path, is_github_api:, use_auth:, max_time:)
       File.write(headers_path, "")
       File.write(body_path, "")
 
       stdout, stderr, status = CurlClient.get(
-        url, @config, headers_path, body_path, is_github_api: is_github_api, use_auth: use_auth
+        url, @config, headers_path, body_path, is_github_api: is_github_api, use_auth: use_auth, max_time: max_time
       )
-      return [:transient, format_curl_error(status, stderr), nil] unless status.success?
+      return [:transient, CurlClient.format_error(status, stderr), nil] unless status.success?
 
       headers = CurlClient.read_headers(headers_path)
       classify_http_response(url, stdout.strip, headers, body_path, is_github_api: is_github_api, use_auth: use_auth)
@@ -324,12 +348,12 @@ module ResolveCbAlias
 
     def classify_http_response(url, http_code, headers, body_path, is_github_api:, use_auth:)
       return parse_body_response(body_path) if http_code == "200"
-      return drop_auth_and_retry(http_code) if retry_without_auth?(http_code, is_github_api, use_auth)
-      return [:transient, "HTTP #{http_code}", Headers.retry_after_seconds(headers)] if retryable_http?(http_code)
 
       if rate_limited?(http_code, headers, is_github_api)
         return [:transient, "HTTP 403 (rate limited)", Headers.retry_after_seconds(headers)]
       end
+      return drop_auth_and_retry(http_code) if retry_without_auth?(http_code, is_github_api, use_auth)
+      return [:transient, "HTTP #{http_code}", Headers.retry_after_seconds(headers)] if retryable_http?(http_code)
 
       raise NonTransientError, "Failed to fetch #{url}: HTTP #{http_code}"
     end
@@ -346,17 +370,24 @@ module ResolveCbAlias
       [:transient, e.message, nil]
     end
 
-    def pause_before_retry(url, attempt, max_attempts, start, budget, reason, retry_after)
-      elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
-      remaining = budget - elapsed
-      if attempt >= max_attempts || remaining <= 0
+    def pause_before_retry(url, attempt, max_attempts, start, deadline, reason, retry_after)
+      now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      elapsed = now - start
+      remaining = deadline ? deadline - now : 0
+      delay = compute_retry_delay(attempt, max_attempts, remaining, retry_after)
+      if delay.nil?
         raise TransientError,
               "Failed to fetch #{url} after #{attempt}/#{max_attempts} attempts (#{elapsed.round(1)}s): #{reason}"
       end
 
-      delay = Backoff.compute(attempt, retry_after, remaining, backoff_base: @config.backoff_base, max_backoff: @config.max_backoff)
       @err_io.puts "Attempt #{attempt}/#{max_attempts} for #{url} failed (#{reason}); retrying in #{delay}s"
       sleep(delay) if delay.positive?
+    end
+
+    def compute_retry_delay(attempt, max_attempts, remaining, retry_after)
+      return nil if attempt >= max_attempts || remaining < 1.0
+
+      Backoff.compute(attempt, retry_after, remaining, backoff_base: @config.backoff_base, max_backoff: @config.max_backoff)
     end
 
     def retry_without_auth?(code, is_github_api, use_auth)
@@ -368,12 +399,7 @@ module ResolveCbAlias
     end
 
     def rate_limited?(code, headers, is_github_api)
-      is_github_api && code == "403" && headers["x-ratelimit-remaining"] == "0"
-    end
-
-    def format_curl_error(status, stderr)
-      detail = stderr.tr("\r\n", "  ").strip
-      detail.empty? ? "curl exit #{status.exitstatus}" : "curl exit #{status.exitstatus} (#{detail})"
+      is_github_api && code == "403" && (headers["x-ratelimit-remaining"] == "0" || !Headers.retry_after_seconds(headers).nil?)
     end
   end
 
@@ -558,6 +584,8 @@ module ResolveCbAlias
         [:ok, VALID_YAML],
       ],
       "/dead503" => [[:status, [503, {}, "down"]]],
+      "/throttle60" => [[:status, [429, {"Retry-After" => "60"}, "throttled"]]],
+      "/always_slow" => [[:slow, 5.0]],
       "/fallback" => [[:ok, VALID_YAML]],
       "/missing404" => [[:status, [404, {}, "Not Found"]]],
       "/shouldnotcall" => [[:ok, VALID_YAML]],
@@ -608,7 +636,7 @@ module ResolveCbAlias
         verify_fallback_and_redirects(server.base_url, server.counts)
         verify_http_404_and_unknown_alias(server.base_url, server.counts)
         verify_malformed_and_exhausted(server.base_url, server.counts)
-        verify_http_date_retry_after
+        SelfTestBudget.verify(server.base_url, server.counts)
       ensure
         server.close
       end
@@ -675,10 +703,55 @@ module ResolveCbAlias
       assert_true(err.is_a?(TransientError) && err.message.include?("3/3") && err.message.include?("HTTP 503"), "always503")
       assert_eq(counts["/always503"], 3, "always503 attempts")
     end
+  end
 
-    def verify_http_date_retry_after
+  # Retry-budget, Retry-After, and GitHub secondary rate-limit assertions for --self-test.
+  module SelfTestBudget
+    module_function
+
+    def verify(base, counts)
+      verify_backoff_rules
+      verify_live_budget(base, counts)
+      verify_github_secondary_rate_limit
+    end
+
+    def verify_backoff_rules
       now = Time.utc(2026, 12, 25, 12, 0, 0)
-      assert_eq(Headers.retry_after_seconds({"retry-after" => "Fri, 25 Dec 2026 12:00:07 GMT"}, now: now), 7, "HTTP-date Retry-After")
+      SelfTest.assert_eq(Headers.retry_after_seconds({"retry-after" => "Fri, 25 Dec 2026 12:00:07 GMT"}, now: now), 7, "HTTP-date")
+      SelfTest.assert_eq(Backoff.compute(1, 60, 120.0, backoff_base: 1, max_backoff: 30), 60, "Retry-After > max_backoff")
+      SelfTest.assert_eq(Backoff.compute(1, 60, 45.0, backoff_base: 1, max_backoff: 30), nil, "Retry-After > budget")
+      SelfTest.assert_eq(Backoff.compute(1, nil, 120.0, backoff_base: 60, max_backoff: 30), 30, "exp capped at max_backoff")
+    end
+
+    def verify_live_budget(base, counts)
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      ver, err, _gho = SelfTest.run_case(
+        "SERVER_ALIAS" => "8.0-release", "CB_ALIAS_URL" => "#{base}/throttle60",
+        "CB_ALIAS_FALLBACK_URL" => "#{base}/fallback", "CB_ALIAS_RETRY_MAX_TIME" => "5"
+      )
+      dt = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      SelfTest.assert_eq([err, ver, counts["/throttle60"]], [nil, "8.0.4", 1], "throttle60 immediate failover")
+      SelfTest.assert_true(dt < 3.0, "throttle60 did not sleep early (#{dt.round(2)}s)")
+
+      t0 = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      _ver, err, _gho = SelfTest.run_case(
+        "SERVER_ALIAS" => "8.0-release", "CB_ALIAS_URL" => "#{base}/always_slow",
+        "CB_ALIAS_MAX_TIME" => "3", "CB_ALIAS_RETRY_MAX_TIME" => "4", "CB_ALIAS_MAX_ATTEMPTS" => "4"
+      )
+      dt = Process.clock_gettime(Process::CLOCK_MONOTONIC) - t0
+      SelfTest.assert_true(err.is_a?(TransientError) && dt < 5.5, "budget caps curl --max-time (#{dt.round(2)}s)")
+    end
+
+    def verify_github_secondary_rate_limit
+      fetcher = Fetcher.new(Config.from_env({"SERVER_ALIAS" => "8.0-release"}), "8.0", "release", err_io: StringIO.new)
+      sec_headers = {"x-ratelimit-remaining" => "50", "retry-after" => "10"}
+      [true, false].each do |auth|
+        res = fetcher.send(:classify_http_response, DEFAULT_FALLBACK_URL, "403", sec_headers, "", is_github_api: true, use_auth: auth)
+        SelfTest.assert_eq(res, [:transient, "HTTP 403 (rate limited)", 10], "secondary 403 rate limit auth=#{auth}")
+      end
+      res = fetcher.send(:classify_http_response, DEFAULT_FALLBACK_URL, "403", {"x-ratelimit-remaining" => "50"}, "",
+                         is_github_api: true, use_auth: true)
+      SelfTest.assert_eq(res, [:retry_without_auth, nil, nil], "non-rate-limit 403 drops auth")
     end
   end
 end

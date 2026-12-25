@@ -36,8 +36,8 @@ A GitHub Action used by the SDK team to resolve a [couchbaselabs/cb-alias](https
 ## Behaviour and requirements
 
 - Requires `curl` and `ruby` (standard library only; no gems or `yq`).
-- Fetches `products.yml` from `raw.githubusercontent.com` with up to `6` attempts within a `120 s` retry budget (`15 s` connect timeout, `30 s` transfer timeout).
-- Retries transport errors, HTTP `408`/`429`/`5xx`, GitHub API rate-limit `403`, and empty, non-UTF-8, or malformed HTTP `200` YAML payloads with jittered exponential backoff (`1 s` base, `30 s` cap), honoring integer and HTTP-date `Retry-After` headers from the final response.
+- Fetches `products.yml` from `raw.githubusercontent.com` with up to `6` attempts within a `120 s` retry budget (`15 s` connect timeout, `30 s` transfer timeout, each capped to the remaining budget).
+- Retries transport errors, HTTP `408`/`429`/`5xx`, GitHub API primary and secondary rate-limit `403`, and empty, non-UTF-8, or malformed HTTP `200` YAML payloads with jittered exponential backoff (`1 s` base, `30 s` cap). Honors integer and HTTP-date `Retry-After` headers from the final response in full when they fit within the remaining budget, or exhausts the endpoint immediately when they do not.
 - Falls back to `https://api.github.com/repos/couchbaselabs/cb-alias/contents/products.yml` (`3` attempts, `45 s` budget) when `raw.githubusercontent.com` exhausts retries, retrying unauthenticated if a scoped token receives HTTP `401` or `403`.
 - Fails immediately without retrying on malformed aliases, non-transient HTTP `4xx` (such as `404`), and unknown aliases.
 - Stores temporary files inside `RUNNER_TEMP` (or the system temp directory) and removes them on exit without writing to the workspace.
